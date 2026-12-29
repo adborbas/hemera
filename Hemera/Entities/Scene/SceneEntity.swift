@@ -14,6 +14,7 @@ final class SceneEntity: StoredEntity {
     var isAvailable: Bool = true
     var isHidden: Bool = false
     var isHiddenInHA: Bool = false
+    var registryId: String?
     var area: AreaEntity?
 
     convenience init(entityId: String) {

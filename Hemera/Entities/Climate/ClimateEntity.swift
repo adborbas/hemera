@@ -35,6 +35,7 @@ final class ClimateEntity: StoredEntity {
     var isAvailable: Bool = true
     var isHidden: Bool = false
     var isHiddenInHA: Bool = false
+    var registryId: String?
     var area: AreaEntity?
 
     var supportedFeatures: SupportedFeatures {

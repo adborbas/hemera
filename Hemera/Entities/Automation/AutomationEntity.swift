@@ -16,6 +16,7 @@ final class AutomationEntity: StoredEntity {
     var isAvailable: Bool = true
     var isHidden: Bool = false
     var isHiddenInHA: Bool = false
+    var registryId: String?
     var area: AreaEntity?
 
     var isOn: Bool { state == .on }

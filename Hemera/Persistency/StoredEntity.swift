@@ -23,11 +23,12 @@ protocol StoredEntity: PersistentModel {
     var deviceId: String? { get set }
     var area: AreaEntity? { get set }
 
-    /// Whether this entity still exists on the Home Assistant server.
+    /// Whether the Home Assistant server currently reports this entity.
     ///
     /// This is app-computed metadata, distinct from HA's native `"unavailable"` state
     /// (which means the device is temporarily unreachable). `isAvailable == false` means
-    /// the entity was not present in the last full sync from the server.
+    /// the entity was not present in the last full sync from the server, yet not known to be deleted
+    /// either: it is disabled, say, or its integration isn't loaded.
     var isAvailable: Bool { get set }
 
     /**
@@ -46,6 +47,9 @@ protocol StoredEntity: PersistentModel {
      local `isHidden` only ever applies to entities HA still considers visible.
     */
     var isHiddenInHA: Bool { get set }
+
+    /// Home Assistant's permanent id for this entity, which a changed `entityId` keeps. `nil` when it has none.
+    var registryId: String? { get set }
 
     /// Returns a predicate matching a single entity by its entityId.
     ///
@@ -136,7 +140,7 @@ extension StoredEntity {
     }
 
     /// Marks all entities of this type as unavailable if their entityId is not in the given set.
-    /// Called after a full sync to flag entities that no longer exist on the server.
+    /// Called after a full sync. Ones deleted from the server are then removed by `deleteMissing`.
     static func markMissingAsUnavailable(serverEntityIds: Set<String>, in context: ModelContext) {
         let descriptor = FetchDescriptor<Self>()
         let allEntities: [Self]
@@ -149,6 +153,60 @@ extension StoredEntity {
         for entity in allEntities where !serverEntityIds.contains(entity.entityId) {
             entity.isAvailable = false
         }
+    }
+
+    /// Deletes all entities of this type whose entityId is not in the given set.
+    static func deleteMissing(knownEntityIds: Set<String>, in context: ModelContext) {
+        let allEntities: [Self]
+        do {
+            allEntities = try context.fetch(FetchDescriptor<Self>())
+        } catch {
+            Log.warning("Failed to fetch \(Self.domain) entities for deletion", cause: error)
+            return
+        }
+        for entity in allEntities where !knownEntityIds.contains(entity.entityId) {
+            context.delete(entity)
+        }
+    }
+
+    /// Finds entities of this type whose id Home Assistant changed, as `old id → new id`.
+    static func renames(entityIdsByRegistryId: [String: String], in context: ModelContext) -> [String: String] {
+        var renames: [String: String] = [:]
+        for entity in (try? context.fetch(FetchDescriptor<Self>())) ?? [] {
+            guard let newId = entity.registryId.flatMap({ entityIdsByRegistryId[$0] }), newId != entity.entityId
+            else { continue }
+            renames[entity.entityId] = newId
+        }
+        return renames
+    }
+
+    /// Moves an entity to its new id. If that id is already stored, its row takes over what the old one had.
+    static func rename(from oldId: String, to newId: String, in context: ModelContext) {
+        guard let entity = fetch(byId: oldId, in: context) else { return }
+        if let successor = fetch(byId: newId, in: context) {
+            successor.isHidden = entity.isHidden
+            successor.area = successor.area ?? entity.area
+            successor.deviceId = successor.deviceId ?? entity.deviceId
+            context.delete(entity)
+        } else {
+            entity.entityId = newId
+        }
+    }
+
+    /// Stores each entity's permanent registry id. Writes only on change to avoid spurious observation.
+    static func assignRegistryIds(_ registryIdsByEntityId: [String: String], in context: ModelContext) {
+        for entity in (try? context.fetch(FetchDescriptor<Self>())) ?? [] {
+            let registryId = registryIdsByEntityId[entity.entityId]
+            if entity.registryId != registryId {
+                entity.registryId = registryId
+            }
+        }
+    }
+
+    /// Deletes the entity with the given ID, if this type owns it.
+    static func deleteIfMatch(entityId: String, in context: ModelContext) {
+        guard let entity = fetch(byId: entityId, in: context) else { return }
+        context.delete(entity)
     }
 
     /**

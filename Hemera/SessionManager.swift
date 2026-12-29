@@ -250,6 +250,7 @@ private extension SessionManager {
             entityRegistry: .shared,
             errorNotifier: errorNotifier,
             iconResolver: .shared,
+            onEntityRenamed: { [weak factory] oldId in factory?.evict(entityId: oldId) },
             onSyncComplete: { [weak self] payload in
                 self?.isResyncing = false
                 self?.fillSuggestedHomeIfNeeded(payload)

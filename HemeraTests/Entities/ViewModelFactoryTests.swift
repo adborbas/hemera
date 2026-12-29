@@ -26,6 +26,30 @@ struct ViewModelFactoryTests {
         #expect(factory.makeViewModel(forEntityId: "light.test") == nil)
     }
 
+    /// The new entity has the old one's id, so only the deletion itself can tell the cached VM is dead.
+    @Test
+    func makeViewModel_afterEntityIsDeletedAndRecreated_showsTheNewEntity() throws {
+        let (factory, context) = makeFactory()
+        let area = AreaEntity(areaId: "kitchen", name: "Kitchen")
+        let old = LightEntity(entityId: "light.test", name: "Old", state: .on)
+        context.insert(area)
+        context.insert(old)
+        old.area = area
+        try context.save()
+        _ = factory.makeViewModel(forEntityId: "light.test")
+
+        context.delete(old)
+        try context.save()
+        let new = LightEntity(entityId: "light.test", name: "New", state: .on)
+        context.insert(new)
+        new.area = area
+        try context.save()
+
+        #expect(factory.makeViewModel(forLiveEntityId: "light.test")?.name == "New")
+        #expect(factory.makeViewModel(forEntityId: "light.test")?.name == "New")
+        #expect(factory.makeViewModels(for: area).map(\.name) == ["New"])
+    }
+
     @Test
     func makeViewModel_forLiveEntity_returnsSameCachedInstance() throws {
         let (factory, context) = makeFactory()

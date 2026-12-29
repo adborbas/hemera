@@ -29,10 +29,13 @@ final class HADataSyncService {
     private let entityRegistry: EntityRegistry
     private let errorNotifier: ErrorNotifier?
     private let iconResolver: IconResolver
+    /// Receives the id an entity had before Home Assistant changed it.
+    private let onEntityRenamed: @MainActor (String) -> Void
     /// Receives the applied payload, or `nil` when the sync failed.
     private let onSyncComplete: @MainActor (SyncPayload?) -> Void
 
     private var stateChangedToken: HACancellable?
+    private var registryUpdatedToken: HACancellable?
 
     /**
      One save per burst of `state_changed` events rather than one per event. The in-place
@@ -58,6 +61,9 @@ final class HADataSyncService {
      */
     private var bufferedEvents: [HAResponseEventStateChanged] = []
 
+    /// Deletions and id changes received before the snapshot was applied, which may predate them.
+    private var bufferedRegistryEvents: [HAResponseEvent] = []
+
     /**
      Cap on `bufferedEvents` so a stalled sync (live socket, but a `getStates`
      that never returns) can't grow the buffer without bound. Past the cap the
@@ -73,6 +79,7 @@ final class HADataSyncService {
 
     deinit {
         stateChangedToken?.cancel()
+        registryUpdatedToken?.cancel()
         pendingSave?.cancel()
     }
 
@@ -85,6 +92,7 @@ final class HADataSyncService {
         errorNotifier: ErrorNotifier? = nil,
         iconResolver: IconResolver,
         eventSaveDelay: Duration = HADataSyncService.defaultEventSaveDelay,
+        onEntityRenamed: @MainActor @escaping (String) -> Void = { _ in },
         onSyncComplete: @MainActor @escaping (SyncPayload?) -> Void
     ) {
         self.connectionManager = connectionManager
@@ -93,6 +101,7 @@ final class HADataSyncService {
         self.errorNotifier = errorNotifier
         self.iconResolver = iconResolver
         self.eventSaveDelay = eventSaveDelay
+        self.onEntityRenamed = onEntityRenamed
         self.onSyncComplete = onSyncComplete
     }
 
@@ -172,6 +181,13 @@ final class HADataSyncService {
     }
 
     private func applyEntities(_ payload: SyncPayload) async {
+        // Before the upserts, which would store a renamed entity as a new one.
+        if let registry = payload.entityRegistry {
+            renameEntities(entityRegistry.renames(
+                entityIdsByRegistryId: registry.entityIdsByRegistryId, in: mainContext
+            ))
+        }
+
         for (index, entity) in payload.entities.enumerated() {
             entityRegistry.upsert(from: entity, in: mainContext)
             if (index + 1).isMultiple(of: Self.yieldBatchSize) {
@@ -183,19 +199,30 @@ final class HADataSyncService {
         let serverEntityIds = Set(payload.entities.map(\.entityId))
         entityRegistry.markMissingEntitiesAsUnavailable(serverEntityIds: serverEntityIds, in: mainContext)
 
+        /**
+         An entity Home Assistant doesn't report may only be disabled, or its integration not loaded.
+         It is deleted when a fully loaded server doesn't have it in the entity registry either. Entities
+         without a `unique_id` are never in the registry, so for those the states alone decide.
+         Home tiles follow the same rule, so a server that is still starting never costs the user a tile.
+        */
+        if payload.isServerFullyLoaded, !serverEntityIds.isEmpty, let registry = payload.entityRegistry {
+            let knownEntityIds = serverEntityIds.union(registry.entityIds)
+            entityRegistry.deleteMissingEntities(knownEntityIds: knownEntityIds, in: mainContext)
+            HomeTile.pruneOrphaned(keeping: knownEntityIds, in: mainContext)
+        }
+
+        if let registry = payload.entityRegistry {
+            let registryIdsByEntityId = Dictionary(
+                registry.entityIdsByRegistryId.map { ($1, $0) }, uniquingKeysWith: { first, _ in first }
+            )
+            entityRegistry.assignRegistryIds(registryIdsByEntityId, in: mainContext)
+        }
+
         // Apply Home Assistant's own hidden flag only when the registry fetch
         // succeeded, so a transient failure never clears persisted HA-hidden state.
         if let hiddenEntityIds = payload.hiddenEntityIds {
             entityRegistry.applyHAHidden(hiddenEntityIds, in: mainContext)
         }
-
-        /**
-         Remove Home tiles whose entity is entirely gone from the server. Keyed on
-         presence in the sync (not `isAvailable`), so a merely-`"unavailable"` entity
-         keeps its tile. A `getStates` failure aborts sync before this point, so
-         reaching here implies entities were fetched; the empty-set guard is belt-and-braces.
-         */
-        HomeTile.pruneOrphaned(keeping: serverEntityIds, in: mainContext)
     }
 
     /// Returns the lookup area→floor links resolve through. Skipped when the fetch failed.
@@ -332,6 +359,8 @@ final class HADataSyncService {
         let iconTranslations: IconTranslations?
         /// `nil` when the entity-registry fetch failed.
         var entityRegistry: EntityRegistrySnapshot? = nil
+        /// Whether everything set up on the server had loaded. `false` suppresses deleting entities.
+        var isServerFullyLoaded = false
     }
 
     private func fetchSyncPayload() async throws -> SyncPayload {
@@ -345,10 +374,12 @@ final class HADataSyncService {
         async let deviceRegistryTask = fetchDeviceRegistry()
         async let floorRegistryTask = fetchFloorRegistry()
         async let iconTranslationsTask = fetchIconTranslations()
+        async let isServerFullyLoadedTask = fetchIsServerFullyLoaded()
 
         let (entities, entityRegistryResult, areaRegistry, deviceRegistry, floorRegistry, iconTranslations) = try await (
             entitiesTask, entityRegistryTask, areaRegistryTask, deviceRegistryTask, floorRegistryTask, iconTranslationsTask
         )
+        let isServerFullyLoaded = await isServerFullyLoadedTask
         let deviceMappings = entityRegistryResult?.deviceMappings ?? []
         let hiddenEntityIds = entityRegistryResult?.hiddenEntityIds
 
@@ -397,8 +428,29 @@ final class HADataSyncService {
             floorSortOrder: floorSortOrder,
             areaFloorIds: areaFloorIds,
             iconTranslations: iconTranslations,
-            entityRegistry: entityRegistryResult
+            entityRegistry: entityRegistryResult,
+            isServerFullyLoaded: isServerFullyLoaded
         )
+    }
+
+    // MARK: - Server State
+
+    /// `false` on failure, so an unknown server state never deletes entities.
+    private func fetchIsServerFullyLoaded() async -> Bool {
+        do {
+            return Self.isFullyLoaded(try await conn.send(HARequest(type: .webSocket("get_config"), data: [:])))
+        } catch {
+            Log.error("Failed to fetch server config — keeping entities the server doesn't report", cause: error)
+            return false
+        }
+    }
+
+    /// Recovery mode skips most integrations and safe mode skips custom ones, though both report `RUNNING`.
+    static func isFullyLoaded(_ config: HAData) -> Bool {
+        guard case let .dictionary(dict) = config else { return false }
+        return dict["state"] as? String == "RUNNING"
+            && dict["recovery_mode"] as? Bool != true
+            && dict["safe_mode"] as? Bool != true
     }
 
     // MARK: - Icon Translations
@@ -503,6 +555,54 @@ final class HADataSyncService {
                 self.handleStateChanged(event)
             }
         }
+
+        registryUpdatedToken?.cancel()
+        registryUpdatedToken = conn.subscribe(to: .events("entity_registry_updated")) { [weak self] _, event in
+            guard let self else { return }
+            // Delivered on `.main` in order, as above.
+            MainActor.assumeIsolated {
+                self.handleRegistryUpdated(event)
+            }
+        }
+    }
+
+    /**
+     Deletes or renames an entity as soon as Home Assistant does. A `state_changed` without a new state
+     can't stand in for the deletion: disabling an entity, or its integration, sends the same.
+    */
+    func handleRegistryUpdated(_ event: HAResponseEvent) {
+        guard isSnapshotApplied else {
+            bufferedRegistryEvents.append(event)
+            return
+        }
+        applyRegistryUpdated(event)
+    }
+
+    private func applyRegistryUpdated(_ event: HAResponseEvent) {
+        guard let entityId = event.data["entity_id"] as? String else { return }
+        if event.data["action"] as? String == "remove" {
+            entityRegistry.delete(entityId: entityId, in: mainContext)
+            HomeTile.delete(entityId: entityId, in: mainContext)
+            saveBatch("entity deletion")
+        } else if let oldId = event.data["old_entity_id"] as? String, oldId != entityId {
+            renameEntities([oldId: entityId])
+        }
+    }
+
+    /**
+     Moves entities and their Home tiles to their new ids. An id that another entity is about to leave
+     is taken last, so a new device can take over the id of the one it replaces. Each move is saved on
+     its own, because ids are unique in the store.
+    */
+    private func renameEntities(_ renames: [String: String]) {
+        var pending = renames
+        while let next = pending.first(where: { pending[$0.value] == nil }) ?? pending.first {
+            pending[next.key] = nil
+            entityRegistry.rename(from: next.key, to: next.value, in: mainContext)
+            HomeTile.rename(from: next.key, to: next.value, in: mainContext)
+            saveBatch("entity rename")
+            onEntityRenamed(next.key)
+        }
     }
 
     func handleStateChanged(_ event: HAResponseEventStateChanged) {
@@ -533,6 +633,9 @@ final class HADataSyncService {
         for event in pending {
             applyStateChanged(event)
         }
+        let registryEvents = bufferedRegistryEvents
+        bufferedRegistryEvents.removeAll()
+        registryEvents.forEach(applyRegistryUpdated)
         // A replayed backlog must land now, not sit behind the burst timer.
         pendingSave?.cancel()
         pendingSave = nil

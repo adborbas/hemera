@@ -6,7 +6,7 @@ import Testing
 /**
  Tests reconciliation of `HomeTile` rows against the entities present in a sync.
  Exercises the helper `HADataSyncService.applySyncPayload` calls after computing
- `serverEntityIds`, without needing a live connection.
+ `knownEntityIds`, without needing a live connection.
  */
 @MainActor
 struct HomeTilePruneTests {
