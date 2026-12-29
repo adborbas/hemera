@@ -35,10 +35,28 @@ final class ViewModelFactory {
     /// In production the container is app-scoped and never released; in demo mode this prevents premature deallocation
     /// when `SessionManager.tearDownDemoSession()` drops its own reference.
     private let container: ModelContainer
+    private nonisolated(unsafe) var saveObserver: (any NSObjectProtocol)?
 
     init(context: ModelContext, container: ModelContainer) {
         self.context = context
         self.container = container
+
+        // An entity recreated under the same id would otherwise get the VM of the deleted one.
+        saveObserver = NotificationCenter.default.addObserver(
+            forName: ModelContext.didSave,
+            object: context,
+            queue: nil
+        ) { [weak self] notification in
+            let key = ModelContext.NotificationKey.deletedIdentifiers.rawValue
+            guard let deleted = notification.userInfo?[key] as? [PersistentIdentifier], !deleted.isEmpty else { return }
+            MainActor.assumeIsolated { self?.evictDeletedEntities() }
+        }
+    }
+
+    deinit {
+        if let saveObserver {
+            NotificationCenter.default.removeObserver(saveObserver)
+        }
     }
 
     /// Registers a domain's ViewModel factory.
@@ -109,6 +127,15 @@ final class ViewModelFactory {
     /// For callers that hold the live model, so a cache hit skips the existence fetch.
     func makeViewModel(forLiveEntityId entityId: String) -> (any EntityCardViewModel)? {
         cache[entityId] ?? makeViewModel(forEntityId: entityId)
+    }
+
+    /// Drops the VM of an entity whose id changed, so an entity that takes over the old id gets its own.
+    func evict(entityId: String) {
+        cache[entityId] = nil
+    }
+
+    private func evictDeletedEntities() {
+        cache = cache.filter { entityExists($0.key) }
     }
 
     /// Whether the entity backing a cached VM still exists in storage. Targets the

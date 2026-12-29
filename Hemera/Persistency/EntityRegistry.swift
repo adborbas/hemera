@@ -20,6 +20,11 @@ final class EntityRegistry: Sendable {
         let assignArea: @Sendable (AreaEntity, String, ModelContext) -> Void
         let assignDeviceId: @Sendable (String, String?, String, ModelContext) -> Void
         let markMissing: @Sendable (Set<String>, ModelContext) -> Void
+        let deleteMissing: @Sendable (Set<String>, ModelContext) -> Void
+        let delete: @Sendable (String, ModelContext) -> Void
+        let renames: @Sendable ([String: String], ModelContext) -> [String: String]
+        let rename: @Sendable (String, String, ModelContext) -> Void
+        let assignRegistryIds: @Sendable ([String: String], ModelContext) -> Void
         let clearAreas: @Sendable (Set<String>, ModelContext) -> Void
         let applyHAHidden: @Sendable (Set<String>, ModelContext) -> Void
     }
@@ -51,6 +56,21 @@ final class EntityRegistry: Sendable {
                 },
                 markMissing: { serverEntityIds, context in
                     type.markMissingAsUnavailable(serverEntityIds: serverEntityIds, in: context)
+                },
+                deleteMissing: { knownEntityIds, context in
+                    type.deleteMissing(knownEntityIds: knownEntityIds, in: context)
+                },
+                delete: { entityId, context in
+                    type.deleteIfMatch(entityId: entityId, in: context)
+                },
+                renames: { entityIdsByRegistryId, context in
+                    type.renames(entityIdsByRegistryId: entityIdsByRegistryId, in: context)
+                },
+                rename: { oldId, newId, context in
+                    type.rename(from: oldId, to: newId, in: context)
+                },
+                assignRegistryIds: { registryIdsByEntityId, context in
+                    type.assignRegistryIds(registryIdsByEntityId, in: context)
                 },
                 clearAreas: { keptEntityIds, context in
                     type.clearAreaIfNotIn(keptEntityIds, in: context)
@@ -97,6 +117,40 @@ final class EntityRegistry: Sendable {
         let regs = registrations.withLock { Array($0.values) }
         for registration in regs {
             registration.markMissing(serverEntityIds, context)
+        }
+    }
+
+    /// Deletes entities whose id is not in the given set. Dispatches to each registered entity type.
+    func deleteMissingEntities(knownEntityIds: Set<String>, in context: ModelContext) {
+        let regs = registrations.withLock { Array($0.values) }
+        for registration in regs {
+            registration.deleteMissing(knownEntityIds, context)
+        }
+    }
+
+    /// Deletes a single entity by ID.
+    func delete(entityId: String, in context: ModelContext) {
+        registration(forEntityId: entityId)?.delete(entityId, context)
+    }
+
+    /// Finds entities of every type whose id Home Assistant changed, as `old id → new id`.
+    func renames(entityIdsByRegistryId: [String: String], in context: ModelContext) -> [String: String] {
+        let regs = registrations.withLock { Array($0.values) }
+        return regs.reduce(into: [:]) { result, registration in
+            result.merge(registration.renames(entityIdsByRegistryId, context)) { first, _ in first }
+        }
+    }
+
+    /// Moves an entity to its new id. Home Assistant never changes the domain.
+    func rename(from oldId: String, to newId: String, in context: ModelContext) {
+        registration(forEntityId: oldId)?.rename(oldId, newId, context)
+    }
+
+    /// Stores Home Assistant's permanent registry ids. Dispatches to each registered entity type.
+    func assignRegistryIds(_ registryIdsByEntityId: [String: String], in context: ModelContext) {
+        let regs = registrations.withLock { Array($0.values) }
+        for registration in regs {
+            registration.assignRegistryIds(registryIdsByEntityId, context)
         }
     }
 

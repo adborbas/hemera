@@ -55,6 +55,10 @@ struct DeviceMapping: Sendable {
 
 /// The slice of the entity registry Hemera reads, for syncing and for the Suggested Home.
 struct EntityRegistrySnapshot: Sendable {
+    /// Every registered entity, including disabled ones and ones whose integration isn't loaded.
+    let entityIds: Set<String>
+    /// Keyed by the entry's permanent `id`, which stays when the user changes the entity id.
+    let entityIdsByRegistryId: [String: String]
     let deviceMappings: [DeviceMapping]
     let hiddenEntityIds: Set<String>
     /// `entityId → areaId` for entities Home Assistant pins to an area directly, rather than via their device.
@@ -67,6 +71,8 @@ struct EntityRegistrySnapshot: Sendable {
     static func decode(_ haData: HAData) -> EntityRegistrySnapshot? {
         guard case let .array(entries) = haData else { return nil }
 
+        var entityIds: Set<String> = []
+        var entityIdsByRegistryId: [String: String] = [:]
         var deviceMappings: [DeviceMapping] = []
         var hiddenEntityIds: Set<String> = []
         var entityAreaIds: [String: String] = [:]
@@ -76,6 +82,10 @@ struct EntityRegistrySnapshot: Sendable {
             guard case let .dictionary(dict) = entry,
                   let entityId = dict["entity_id"] as? String
             else { continue }
+            entityIds.insert(entityId)
+            if let registryId = dict["id"] as? String {
+                entityIdsByRegistryId[registryId] = entityId
+            }
             if let deviceId = dict["device_id"] as? String {
                 let entityName = dict["name"] as? String ?? dict["original_name"] as? String
                 deviceMappings.append(DeviceMapping(entityId: entityId, deviceId: deviceId, entityName: entityName))
@@ -95,6 +105,8 @@ struct EntityRegistrySnapshot: Sendable {
             }
         }
         return EntityRegistrySnapshot(
+            entityIds: entityIds,
+            entityIdsByRegistryId: entityIdsByRegistryId,
             deviceMappings: deviceMappings,
             hiddenEntityIds: hiddenEntityIds,
             entityAreaIds: entityAreaIds,
